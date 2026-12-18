@@ -1,66 +1,71 @@
+import io
 import json
 import os
-import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
 import threading
 import time
-from flask import Flask, jsonify, request, render_template_string
+import zipfile
+from flask import (
+    Flask,
+    jsonify,
+    request,
+    render_template_string,
+    send_from_directory,
+    abort,
+)
 
 app = Flask(__name__)
 
-# ------------------------------------------------------------------
-#  STATE (Auto-saved to axc_state.json so restarts don't wipe data)
-# ------------------------------------------------------------------
-DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "axc_state.json")
-STATE_LOCK = threading.Lock()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+APPS_DIR = os.path.join(BASE_DIR, "deployments")
+BACKUPS_DIR = os.path.join(BASE_DIR, "backups")
+DATA_FILE = os.path.join(BASE_DIR, "axc_state.json")
 
-DEFAULT_DEPLOYMENTS = [
-    {
-        "id": "axc-1",
-        "name": "axc",
-        "runtime": "Python",
-        "status": "Suspended",
-        "started_at": None,
-        "backup": "2d ago",
-        "mem_used": 0,
-        "mem_limit": 256,
-        "cpu_used": 0,
-        "cpu_limit": 25,
-        "storage_used": 174,
-        "storage_limit": 512,
+os.makedirs(APPS_DIR, exist_ok=True)
+os.makedirs(BACKUPS_DIR, exist_ok=True)
+
+STATE_LOCK = threading.Lock()
+PROCS = {}          # dep_id -> subprocess.Popen
+LOGS = {}           # dep_id -> list[str]
+MAX_LOG_LINES = 400
+
+DEFAULT_STATE = {
+    "deployments": [],
+    "events": [],
+    "domains": [],
+    "settings": {
+        "default_python_entry": "app.py",
+        "default_node_entry": "index.js",
+        "auto_restart": False,
     },
-    {
-        "id": "axc-2",
-        "name": "web-frontend",
-        "runtime": "Node.js",
-        "status": "Running",
-        "started_at": time.time() - 7300,
-        "backup": "4h ago",
-        "mem_used": 180,
-        "mem_limit": 512,
-        "cpu_used": 12,
-        "cpu_limit": 50,
-        "storage_used": 310,
-        "storage_limit": 1024,
-    },
-    {
-        "id": "axc-3",
-        "name": "api-gateway",
-        "runtime": "Go",
-        "status": "Running",
-        "started_at": time.time() - 940,
-        "backup": "12m ago",
-        "mem_used": 64,
-        "mem_limit": 256,
-        "cpu_used": 4,
-        "cpu_limit": 40,
-        "storage_used": 88,
-        "storage_limit": 512,
-    },
-]
+}
+
+
+def _slugify(name: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "-", (name or "app").strip().lower()).strip("-")
+    return (s or "app")[:32]
 
 
 def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
+
+
+def _dir_size_mb(path: str) -> int:
+    total = 0
+    if not os.path.exists(path):
+        return 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                total += os.path.getsize(fp)
+            except OSError:
+                pass
+    return max(0, round(total / (1024 * 1024), 1))
 
 
 def load_state():
@@ -68,356 +73,272 @@ def load_state():
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-                return raw.get("deployments", DEFAULT_DEPLOYMENTS), raw.get("events", [])
+                deps = raw.get("deployments", [])
+                # Sync real folders & reset stale running flags after reboot
+                clean_deps = []
+                for d in deps:
+                    slug = _slugify(d.get("slug") or d.get("name", "app"))
+                    folder = os.path.join(APPS_DIR, slug)
+                    if os.path.isdir(folder):
+                        d["slug"] = slug
+                        d["status"] = "Stopped"
+                        d["pid"] = None
+                        d["started_at"] = None
+                        d["storage_used"] = _dir_size_mb(folder)
+                        clean_deps.append(d)
+                settings = {**DEFAULT_STATE["settings"], **(raw.get("settings") or {})}
+                return clean_deps, raw.get("events", []), raw.get("domains", []), settings
         except Exception:
             pass
-    now = time.time()
-    init_events = [
-        {"t": now, "msg": "Deployment 'api-gateway' started", "level": "success"},
-        {"t": now, "msg": "Deployment 'web-frontend' started", "level": "success"},
-        {"t": now, "msg": "Deployment 'axc' suspended by user", "level": "warn"},
-        {"t": now, "msg": "Workspace 'AXC' initialized", "level": "info"},
-    ]
-    return [dict(d) for d in DEFAULT_DEPLOYMENTS], init_events
+    return [], [], [], dict(DEFAULT_STATE["settings"])
 
 
 def save_state():
     try:
         tmp = DATA_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"deployments": deployments, "events": events}, f)
+            json.dump(
+                {
+                    "deployments": deployments,
+                    "events": events,
+                    "domains": domains,
+                    "settings": settings,
+                },
+                f,
+                indent=2,
+            )
         os.replace(tmp, DATA_FILE)
     except Exception:
         pass
 
 
-deployments, events = load_state()
+deployments, events, domains, settings = load_state()
 
 
-def log_event(msg, level="info"):
+def log_event(msg: str, level: str = "info"):
     events.insert(0, {"t": time.time(), "msg": msg, "level": level})
-    del events[60:]
+    del events[80:]
+
+
+def append_app_log(dep_id: str, line: str):
+    buf = LOGS.setdefault(dep_id, [])
+    ts = time.strftime("%H:%M:%S")
+    buf.append(f"[{ts}] {line.rstrip()}")
+    if len(buf) > MAX_LOG_LINES:
+        del buf[: len(buf) - MAX_LOG_LINES]
+
+
+def _reader_thread(dep_id: str, proc: subprocess.Popen):
+    try:
+        for raw in iter(proc.stdout.readline, b""):
+            if not raw:
+                break
+            append_app_log(dep_id, raw.decode("utf-8", errors="replace"))
+    except Exception:
+        pass
+    rc = proc.poll()
+    with STATE_LOCK:
+        if PROCS.get(dep_id) is proc:
+            PROCS.pop(dep_id, None)
+        dep = next((d for d in deployments if d["id"] == dep_id), None)
+        if dep and dep["status"] == "Running":
+            dep["status"] = "Stopped"
+            dep["pid"] = None
+            dep["started_at"] = None
+            append_app_log(dep_id, f"Process exited (code={rc})")
+            log_event(f"'{dep['name']}' exited (code={rc})", "warn")
+            save_state()
+
+
+def _safe_extract_zip(zip_bytes: bytes, dest_dir: str):
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for member in zf.infolist():
+            norm = os.path.normpath(member.filename)
+            if norm.startswith("..") or os.path.isabs(norm):
+                continue
+            target = os.path.abspath(os.path.join(dest_dir, norm))
+            if not target.startswith(os.path.abspath(dest_dir) + os.sep) and target != os.path.abspath(dest_dir):
+                continue
+            if member.is_dir():
+                os.makedirs(target, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(member) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+
+def _detect_entry(folder: str, runtime: str) -> str:
+    if runtime == "Static":
+        return "index.html"
+    if runtime == "Python":
+        for cand in (settings.get("default_python_entry"), "app.py", "main.py", "bot.py", "server.py"):
+            if cand and os.path.isfile(os.path.join(folder, cand)):
+                return cand
+        return settings.get("default_python_entry") or "app.py"
+    if runtime == "Node.js":
+        for cand in (settings.get("default_node_entry"), "index.js", "server.js", "app.js", "bot.js"):
+            if cand and os.path.isfile(os.path.join(folder, cand)):
+                return cand
+        return settings.get("default_node_entry") or "index.js"
+    return "index.html"
+
+
+def _start_process(dep: dict):
+    dep_id = dep["id"]
+    folder = os.path.join(APPS_DIR, dep["slug"])
+    runtime = dep["runtime"]
+    entry = dep.get("entry") or _detect_entry(folder, runtime)
+
+    if runtime == "Static":
+        dep["status"] = "Running"
+        dep["started_at"] = time.time()
+        dep["pid"] = None
+        append_app_log(dep_id, f"Static site live at /apps/{dep['slug']}/")
+        return
+
+    entry_path = os.path.join(folder, entry)
+    if not os.path.isfile(entry_path):
+        raise RuntimeError(f"Entry file '{entry}' not found in {dep['slug']}/")
+
+    if runtime == "Python":
+        cmd = [sys.executable, "-u", entry]
+    elif runtime == "Node.js":
+        cmd = ["node", entry]
+    else:
+        raise RuntimeError("Unsupported runtime")
+
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PORT"] = str(dep.get("port") or 0)
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=folder,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        preexec_fn=os.setsid if os.name != "nt" else None,
+    )
+    PROCS[dep_id] = proc
+    dep["status"] = "Running"
+    dep["pid"] = proc.pid
+    dep["started_at"] = time.time()
+    append_app_log(dep_id, f"Started {' '.join(cmd)} (PID {proc.pid})")
+    threading.Thread(target=_reader_thread, args=(dep_id, proc), daemon=True).start()
+
+
+def _stop_process(dep: dict):
+    dep_id = dep["id"]
+    proc = PROCS.pop(dep_id, None)
+    if proc and proc.poll() is None:
+        try:
+            if os.name != "nt":
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            else:
+                proc.terminate()
+            proc.wait(timeout=4)
+        except Exception:
+            try:
+                if os.name != "nt":
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                else:
+                    proc.kill()
+            except Exception:
+                pass
+        append_app_log(dep_id, "Process stopped.")
+    dep["status"] = "Stopped"
+    dep["pid"] = None
+    dep["started_at"] = None
 
 
 # ------------------------------------------------------------------
-#  TEMPLATE
+#  HTML UI
 # ------------------------------------------------------------------
 HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AXC HOSTING // WORKSPACE</title>
+<title>AXC HOSTING // REAL PANEL</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   :root{
-    --bg:#0a0507;
-    --panel:#130a0d;
-    --panel-2:#170c10;
-    --titlebar:#1e0d12;
-    --border:#3a1620;
-    --border-soft:#2a1017;
-    --red:#ff2d3f;
-    --red-dim:#b81f2c;
-    --red-glow:rgba(255,45,63,.45);
-    --text:#f2e7e9;
-    --muted:#9a727a;
-    --green:#00e6a0;
-    --amber:#ffb020;
-    --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --bg:#0a0507;--panel:#130a0d;--border:#3a1620;--border-soft:#2a1017;
+    --red:#ff2d3f;--red-dim:#b81f2c;--red-glow:rgba(255,45,63,.45);
+    --text:#f2e7e9;--muted:#9a727a;--green:#00e6a0;--amber:#ffb020;
+    --mono:'JetBrains Mono',ui-monospace,Menlo,Consolas,monospace;
     --display:'Rajdhani','Segoe UI',sans-serif;
   }
   html,body{height:100%}
-  body{
-    background:var(--bg);
-    color:var(--text);
-    font-family:var(--mono);
-    font-size:12.5px;
-    overflow:hidden;
-    -webkit-font-smoothing:antialiased;
-  }
+  body{background:var(--bg);color:var(--text);font-family:var(--mono);font-size:12.5px;overflow:hidden}
   body::before{
-    content:'';position:fixed;inset:0;z-index:0;pointer-events:none;
-    background-image:
-      linear-gradient(rgba(255,45,63,.035) 1px,transparent 1px),
-      linear-gradient(90deg,rgba(255,45,63,.035) 1px,transparent 1px);
+    content:'';position:fixed;inset:0;pointer-events:none;
+    background-image:linear-gradient(rgba(255,45,63,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,45,63,.035) 1px,transparent 1px);
     background-size:44px 44px;
-    -webkit-mask-image:radial-gradient(ellipse at 50% 30%,#000 25%,transparent 80%);
-    mask-image:radial-gradient(ellipse at 50% 30%,#000 25%,transparent 80%);
   }
-  body::after{
-    content:'';position:fixed;inset:0;z-index:0;pointer-events:none;
-    background:
-      radial-gradient(ellipse 60% 40% at 50% 0%,rgba(255,45,63,.16),transparent 70%),
-      radial-gradient(ellipse 45% 35% at 88% 100%,rgba(255,45,63,.10),transparent 70%);
-  }
-  .app{position:relative;z-index:1;display:flex;height:100vh;width:100%}
-  .sidebar{
-    width:214px;flex-shrink:0;
-    background:linear-gradient(180deg,#150a0e,#0d0608);
-    border-right:1px solid var(--border);
-    display:flex;flex-direction:column;
-    padding:12px 10px;overflow-y:auto;
-  }
-  .brand{
-    display:flex;align-items:center;gap:9px;
-    padding:6px 8px 14px;margin-bottom:12px;
-    border-bottom:1px solid var(--border-soft);
-  }
-  .brand-mark{
-    width:28px;height:28px;border-radius:3px;
-    background:linear-gradient(135deg,#ff2d3f,#7d0f19);
-    display:grid;place-items:center;
-    font-family:var(--display);font-weight:700;font-size:15px;color:#fff;
-    box-shadow:0 0 14px var(--red-glow),inset 0 0 0 1px rgba(255,255,255,.18);
-  }
-  .brand-name{
-    font-family:var(--display);font-weight:700;font-size:15px;
-    letter-spacing:.06em;text-transform:uppercase;line-height:1;
-  }
+  .app{position:relative;z-index:1;display:flex;height:100vh}
+  .sidebar{width:214px;flex-shrink:0;background:linear-gradient(180deg,#150a0e,#0d0608);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:12px 10px}
+  .brand{display:flex;align-items:center;gap:9px;padding:6px 8px 14px;margin-bottom:10px;border-bottom:1px solid var(--border-soft)}
+  .brand-mark{width:28px;height:28px;border-radius:3px;background:linear-gradient(135deg,#ff2d3f,#7d0f19);display:grid;place-items:center;font-family:var(--display);font-weight:700;font-size:15px;color:#fff}
+  .brand-name{font-family:var(--display);font-weight:700;font-size:15px;letter-spacing:.06em;text-transform:uppercase}
   .brand-name span{color:var(--red)}
-  .brand-sub{font-size:9px;color:#6d4a52;letter-spacing:.18em;text-transform:uppercase;margin-top:3px}
-  .nav-label{
-    font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;
-    color:#6d4a52;padding:10px 8px 6px;
-    display:flex;justify-content:space-between;align-items:center;
-  }
-  .nav-label b{color:var(--red);cursor:pointer;font-size:12px}
-  .nav-item{
-    display:flex;align-items:center;justify-content:space-between;
-    padding:6px 8px;color:var(--muted);cursor:pointer;
-    border-left:2px solid transparent;margin-bottom:1px;
-    transition:background .12s,color .12s,border-color .12s;
-  }
+  .nav-label{font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;color:#6d4a52;padding:10px 8px 6px}
+  .nav-item{display:flex;align-items:center;justify-content:space-between;padding:7px 8px;color:var(--muted);cursor:pointer;border-left:2px solid transparent;margin-bottom:2px}
   .nav-item:hover{background:rgba(255,45,63,.07);color:var(--text)}
-  .nav-item.active{
-    background:linear-gradient(90deg,rgba(255,45,63,.16),rgba(255,45,63,.02));
-    color:#fff;border-left-color:var(--red);
-    box-shadow:inset 0 0 22px rgba(255,45,63,.08);
-  }
-  .nav-badge{
-    background:rgba(255,45,63,.18);color:#ff8a95;font-size:10px;
-    padding:1px 6px;border:1px solid rgba(255,45,63,.25);border-radius:2px;
-  }
-  .sidebar-foot{margin-top:auto;border-top:1px solid var(--border-soft);padding-top:6px}
+  .nav-item.active{background:linear-gradient(90deg,rgba(255,45,63,.16),transparent);color:#fff;border-left-color:var(--red)}
+  .nav-badge{background:rgba(255,45,63,.18);color:#ff8a95;font-size:10px;padding:1px 6px;border:1px solid rgba(255,45,63,.25);border-radius:2px}
   .main{flex:1;display:flex;flex-direction:column;min-width:0}
-  .topbar{
-    height:52px;flex-shrink:0;
-    border-bottom:1px solid var(--border);
-    background:linear-gradient(180deg,#150a0e,#100709);
-    display:flex;align-items:center;justify-content:space-between;
-    padding:0 16px;gap:14px;
-  }
-  .search{
-    flex:1;max-width:440px;display:flex;align-items:center;gap:8px;
-    background:#0c0507;border:1px solid var(--border-soft);
-    padding:6px 10px;border-radius:2px;transition:.15s;
-  }
-  .search:focus-within{
-    border-color:var(--red);
-    box-shadow:0 0 0 1px rgba(255,45,63,.25),0 0 18px rgba(255,45,63,.12);
-  }
-  .search input{
-    flex:1;background:transparent;border:none;outline:none;
-    color:var(--text);font-family:var(--mono);font-size:12px;
-  }
-  .search input::placeholder{color:#5f4047}
-  .kbd{
-    font-size:10px;color:#7a555d;border:1px solid var(--border-soft);
-    padding:1px 5px;border-radius:2px;background:#150a0e;flex-shrink:0;
-  }
-  .top-actions{display:flex;align-items:center;gap:8px}
-  .avatar{
-    width:30px;height:30px;border-radius:3px;
-    background:linear-gradient(135deg,#ff2d3f,#7d0f19);
-    display:grid;place-items:center;font-family:var(--display);
-    font-weight:700;font-size:13px;color:#fff;
-    box-shadow:0 0 12px rgba(255,45,63,.35);
-  }
-  .btn{
-    font-family:var(--mono);font-size:11px;letter-spacing:.06em;
-    text-transform:uppercase;background:#1a0c10;
-    border:1px solid var(--border);color:var(--text);
-    padding:6px 12px;border-radius:2px;cursor:pointer;
-    transition:.12s;white-space:nowrap;
-  }
+  .topbar{height:52px;border-bottom:1px solid var(--border);background:#100709;display:flex;align-items:center;justify-content:space-between;padding:0 16px;gap:12px}
+  .search{flex:1;max-width:440px;display:flex;align-items:center;gap:8px;background:#0c0507;border:1px solid var(--border-soft);padding:6px 10px}
+  .search input{flex:1;background:transparent;border:none;outline:none;color:var(--text);font-family:var(--mono);font-size:12px}
+  .btn{font-family:var(--mono);font-size:11px;letter-spacing:.06em;text-transform:uppercase;background:#1a0c10;border:1px solid var(--border);color:var(--text);padding:6px 12px;cursor:pointer;border-radius:2px;text-decoration:none;display:inline-flex;align-items:center;gap:5px}
   .btn:hover{background:#251015;border-color:var(--red-dim);color:#fff}
-  .btn:active{transform:translateY(1px)}
-  .btn.primary{
-    background:linear-gradient(180deg,#ff2d3f,#c81828);
-    border-color:#ff5a68;color:#fff;font-weight:700;
-    box-shadow:0 0 16px rgba(255,45,63,.35),inset 0 1px 0 rgba(255,255,255,.25);
-  }
-  .btn.primary:hover{
-    box-shadow:0 0 26px rgba(255,45,63,.55),inset 0 1px 0 rgba(255,255,255,.3);
-    filter:brightness(1.08);
-  }
-  .btn.danger:hover{background:rgba(255,45,63,.15);border-color:var(--red);color:#ff8a95}
-  .scroll{flex:1;overflow-y:auto;overflow-x:hidden;padding-bottom:36px}
-  .scroll::-webkit-scrollbar{width:8px;height:8px}
-  .scroll::-webkit-scrollbar-track{background:#0c0507}
-  .scroll::-webkit-scrollbar-thumb{background:#3a1620;border:1px solid #4a1c28}
-  .scroll::-webkit-scrollbar-thumb:hover{background:var(--red-dim)}
-  .hero{
-    padding:22px 20px 0;border-bottom:1px solid var(--border);
-    background:linear-gradient(180deg,rgba(255,45,63,.06),transparent);
-    position:relative;
-  }
-  .hero::after{
-    content:'';position:absolute;left:0;right:0;bottom:-1px;height:1px;
-    background:linear-gradient(90deg,transparent,var(--red),transparent);
-    opacity:.55;
-  }
-  .hero h1{
-    font-family:var(--display);font-size:24px;font-weight:700;
-    letter-spacing:.05em;text-transform:uppercase;margin-bottom:14px;
-  }
-  .hero h1 em{font-style:normal;color:var(--red);text-shadow:0 0 22px var(--red-glow)}
-  .tabs{display:flex;gap:22px}
-  .tab{
-    padding:8px 2px;color:var(--muted);cursor:pointer;
-    font-size:11.5px;letter-spacing:.09em;text-transform:uppercase;
-    border-bottom:2px solid transparent;transition:.12s;
-  }
-  .tab:hover{color:var(--text)}
-  .tab.active{color:#fff;border-bottom-color:var(--red);text-shadow:0 0 12px var(--red-glow)}
-  .stat-grid{
-    display:grid;grid-template-columns:repeat(4,1fr);
-    gap:10px;padding:16px 20px 4px;
-  }
-  .stat{
-    background:linear-gradient(180deg,#170c10,#100709);
-    border:1px solid var(--border-soft);border-left:2px solid var(--red);
-    padding:10px 12px;position:relative;overflow:hidden;
-  }
-  .stat::after{
-    content:'';position:absolute;top:0;right:0;width:46px;height:46px;
-    background:radial-gradient(circle at top right,rgba(255,45,63,.18),transparent 70%);
-  }
-  .stat-label{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:#7a555d}
-  .stat-value{font-family:var(--display);font-size:26px;font-weight:700;line-height:1.15;margin-top:2px}
-  .stat-value .unit{font-size:13px;color:var(--muted);font-family:var(--mono)}
-  .grid{
-    display:grid;grid-template-columns:minmax(0,1fr) 330px;
-    gap:12px;padding:16px 20px;align-items:start;
-  }
-  @media(max-width:1150px){.grid{grid-template-columns:1fr}}
-  .window{
-    background:linear-gradient(180deg,#150a0e,#110709);
-    border:1px solid var(--border);
-    box-shadow:0 0 0 1px rgba(0,0,0,.6),0 12px 40px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.03);
-  }
-  .window-bar{
-    display:flex;align-items:center;justify-content:space-between;
-    padding:7px 10px 7px 14px;
-    background:linear-gradient(180deg,#220f15,#1a0b10);
-    border-bottom:1px solid var(--border);
-    position:relative;
-  }
-  .window-bar::before{
-    content:'';position:absolute;left:0;top:0;bottom:0;width:2px;
-    background:var(--red);box-shadow:0 0 10px var(--red);
-  }
-  .window-title{
-    font-size:10.5px;letter-spacing:.16em;text-transform:uppercase;
-    color:#ff7b87;font-weight:600;
-  }
-  .window-title span{color:#6d4a52;margin-left:6px;letter-spacing:.08em}
-  .window-tools{display:flex;gap:6px;align-items:center}
-  .table-wrap{overflow-x:auto}
+  .btn.primary{background:linear-gradient(180deg,#ff2d3f,#c81828);border-color:#ff5a68;color:#fff;font-weight:700}
+  .btn.danger:hover{background:rgba(255,45,63,.16);border-color:var(--red);color:#ff8a95}
+  .btn-xs{font-family:var(--mono);font-size:10px;text-transform:uppercase;padding:4px 7px;border:1px solid var(--border);background:#1a0c10;color:var(--muted);cursor:pointer;border-radius:2px;text-decoration:none}
+  .btn-xs:hover{color:#fff;border-color:var(--red-dim)}
+  .btn-xs.danger:hover{color:#ff8a95;border-color:var(--red)}
+  .scroll{flex:1;overflow-y:auto;padding:18px 20px 36px}
+  .hero{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border)}
+  .hero h1{font-family:var(--display);font-size:24px;text-transform:uppercase;letter-spacing:.05em}
+  .hero h1 em{font-style:normal;color:var(--red)}
+  .stat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}
+  .stat{background:#12080b;border:1px solid var(--border-soft);border-left:2px solid var(--red);padding:10px 12px}
+  .stat-label{font-size:9.5px;letter-spacing:.15em;text-transform:uppercase;color:#7a555d}
+  .stat-value{font-family:var(--display);font-size:25px;font-weight:700;margin-top:2px}
+  .window{background:#12080b;border:1px solid var(--border);margin-bottom:14px}
+  .window-bar{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:#1c0c11;border-bottom:1px solid var(--border)}
+  .window-title{font-size:10.5px;letter-spacing:.16em;text-transform:uppercase;color:#ff7b87;font-weight:600}
   table{width:100%;border-collapse:collapse;font-size:11.5px}
-  thead th{
-    text-align:left;padding:8px 10px;font-size:9.5px;
-    letter-spacing:.14em;text-transform:uppercase;color:#8a5a63;
-    font-weight:600;background:rgba(255,45,63,.045);
-    border-bottom:1px solid var(--border);white-space:nowrap;
-  }
+  thead th{text-align:left;padding:8px 10px;font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:#8a5a63;border-bottom:1px solid var(--border)}
   tbody td{padding:10px;border-bottom:1px solid rgba(255,45,63,.07);vertical-align:middle}
-  tbody tr:last-child td{border-bottom:none}
-  tbody tr{transition:background .12s}
-  tbody tr:hover{background:rgba(255,45,63,.055)}
-  .dep{display:flex;align-items:center;gap:10px}
-  .dep-icon{
-    width:30px;height:30px;display:grid;place-items:center;
-    background:#1c0c11;border:1px solid var(--border);
-    font-family:var(--display);font-weight:700;font-size:12px;
-    color:#ff6b7a;letter-spacing:.02em;flex-shrink:0;
-  }
-  .dep-name{font-weight:600;color:#fff;font-size:12.5px;white-space:nowrap}
-  .dep-sub{font-size:9.5px;color:var(--muted);letter-spacing:.08em;text-transform:uppercase;margin-top:2px}
-  .status{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase}
-  .dot{width:7px;height:7px;border-radius:50%;flex-shrink:0}
-  .dot.Running{background:var(--green);box-shadow:0 0 10px var(--green);animation:pulse 1.8s infinite}
-  .dot.Suspended{background:var(--red);box-shadow:0 0 8px rgba(255,45,63,.6)}
-  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
-  .status.Running{color:var(--green)}
-  .status.Suspended{color:#ff6b7a}
-  .bar{min-width:112px}
-  .bar-top{display:flex;justify-content:space-between;font-size:10px;color:var(--muted);margin-bottom:4px}
-  .bar-top b{color:#fff;font-weight:500}
-  .bar-track{height:4px;background:#200e13;border:1px solid rgba(255,45,63,.12);position:relative;overflow:hidden}
-  .bar-fill{height:100%;background:linear-gradient(90deg,#ff2d3f,#ff7b87);box-shadow:0 0 8px rgba(255,45,63,.6);transition:width .4s ease}
-  .acts{display:flex;gap:5px;justify-content:flex-end}
-  .btn-xs{
-    font-family:var(--mono);font-size:10px;letter-spacing:.06em;text-transform:uppercase;
-    padding:4px 8px;border:1px solid var(--border);background:#1a0c10;
-    color:var(--muted);cursor:pointer;transition:.12s;border-radius:2px;white-space:nowrap;
-  }
-  .btn-xs:hover{color:#fff;border-color:var(--red-dim);background:#251015}
-  .btn-xs.danger:hover{color:#ff8a95;border-color:var(--red);background:rgba(255,45,63,.14)}
-  .chart-wrap{padding:10px 10px 6px}
-  canvas#chart{width:100%;height:118px;display:block}
-  .legend{display:flex;gap:14px;padding:0 10px 10px;font-size:10px;color:var(--muted);letter-spacing:.06em;text-transform:uppercase}
-  .legend span{display:inline-flex;align-items:center;gap:5px}
-  .swatch{width:8px;height:8px;display:inline-block}
-  .log-list{max-height:300px;overflow-y:auto;padding:8px 10px;font-size:11px}
-  .log-list::-webkit-scrollbar{width:6px}
-  .log-list::-webkit-scrollbar-track{background:#0c0507}
-  .log-list::-webkit-scrollbar-thumb{background:#3a1620}
-  .log-line{display:flex;gap:8px;padding:3px 0;border-bottom:1px dashed rgba(255,45,63,.06)}
-  .log-line:last-child{border-bottom:none}
-  .log-t{color:#6d4a52;flex-shrink:0;font-size:10px}
-  .log-m{color:#c7a9af;word-break:break-word}
-  .log-m.success{color:var(--green)}
-  .log-m.warn{color:var(--amber)}
-  .log-m.danger{color:#ff6b7a}
-  .log-empty{color:var(--muted);padding:16px;text-align:center;font-size:11px}
-  .statusbar{
-    height:26px;flex-shrink:0;border-top:1px solid var(--border);
-    background:#0e0608;display:flex;align-items:center;gap:18px;
-    padding:0 16px;font-size:10px;color:#6d4a52;letter-spacing:.08em;text-transform:uppercase;
-  }
-  .statusbar b{color:#ff7b87;font-weight:600}
-  .live-dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green);animation:pulse 1.6s infinite;display:inline-block;margin-right:5px}
-  .modal-bg{position:fixed;inset:0;background:rgba(3,1,2,.78);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;z-index:100;padding:16px}
+  .status{display:inline-flex;align-items:center;gap:6px;font-size:11px;text-transform:uppercase}
+  .dot{width:7px;height:7px;border-radius:50%}
+  .dot.Running{background:var(--green);box-shadow:0 0 8px var(--green)}
+  .dot.Stopped{background:var(--red)}
+  .acts{display:flex;gap:5px;justify-content:flex-end;flex-wrap:wrap}
+  .grid-2{display:grid;grid-template-columns:1fr 340px;gap:12px}
+  @media(max-width:1100px){.grid-2,.stat-grid{grid-template-columns:1fr 1fr}}
+  .log-list{max-height:280px;overflow-y:auto;padding:8px 12px;font-size:11px}
+  .log-line{padding:3px 0;border-bottom:1px dashed rgba(255,45,63,.06);word-break:break-word}
+  .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.78);display:none;align-items:center;justify-content:center;z-index:100;padding:16px}
   .modal-bg.open{display:flex}
-  .modal{width:440px;max-width:100%;background:linear-gradient(180deg,#170c10,#110709);border:1px solid var(--border);box-shadow:0 0 0 1px #000,0 0 60px rgba(255,45,63,.15),0 24px 60px rgba(0,0,0,.7);animation:pop .18s ease}
-  @keyframes pop{from{opacity:0;transform:scale(.96) translateY(6px)}to{opacity:1;transform:none}}
-  .modal-bar{display:flex;align-items:center;justify-content:space-between;padding:9px 14px;background:linear-gradient(180deg,#220f15,#1a0b10);border-bottom:1px solid var(--border);position:relative}
-  .modal-bar::before{content:'';position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--red);box-shadow:0 0 10px var(--red)}
-  .modal-bar h2{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:#ff7b87;font-weight:600}
-  .modal-close{background:transparent;border:none;color:#8a5a63;cursor:pointer;font-size:14px;line-height:1;padding:2px 4px;transition:.12s}
-  .modal-close:hover{color:var(--red)}
-  .modal-body{padding:18px 16px 6px}
-  .field{margin-bottom:14px}
-  .field label{display:flex;justify-content:space-between;align-items:baseline;font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:#8a5a63;margin-bottom:6px}
-  .field label b{color:#ff7b87;font-weight:600;letter-spacing:.04em}
-  .field input[type=text],.field select{width:100%;background:#0c0507;border:1px solid var(--border-soft);color:var(--text);padding:8px 10px;font-family:var(--mono);font-size:12px;outline:none;border-radius:2px;transition:.15s}
-  .field input[type=text]:focus,.field select:focus{border-color:var(--red);box-shadow:0 0 0 1px rgba(255,45,63,.25)}
-  .field input[type=text]::placeholder{color:#5f4047}
-  .field select option{background:#150a0e;color:var(--text)}
-  input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:5px;background:#200e13;border:1px solid var(--border-soft);outline:none;border-radius:0;cursor:pointer}
-  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:12px;height:16px;background:var(--red);border:1px solid #ff6b7a;cursor:pointer;box-shadow:0 0 10px rgba(255,45,63,.7)}
-  input[type=range]::-moz-range-thumb{width:12px;height:16px;background:var(--red);border:1px solid #ff6b7a;cursor:pointer;border-radius:0;box-shadow:0 0 10px rgba(255,45,63,.7)}
-  .modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px 16px}
-  .toasts{position:fixed;bottom:16px;right:16px;z-index:200;display:flex;flex-direction:column;gap:8px}
-  .toast{background:#170c10;border:1px solid var(--border);border-left:3px solid var(--red);padding:10px 14px;font-size:11px;color:var(--text);box-shadow:0 8px 30px rgba(0,0,0,.6);animation:slideIn .2s ease;max-width:280px}
+  .modal{width:520px;max-width:100%;background:#130a0d;border:1px solid var(--border)}
+  .modal-body{padding:16px}
+  .field{margin-bottom:12px}
+  .field label{display:block;font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:#9a727a;margin-bottom:5px}
+  .field input[type=text],.field select,.field textarea{width:100%;background:#0c0507;border:1px solid var(--border-soft);color:var(--text);padding:8px 10px;font-family:var(--mono);font-size:12px;outline:none}
+  .modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:10px 16px 14px;border-top:1px solid var(--border-soft)}
+  .toasts{position:fixed;bottom:14px;right:14px;z-index:200;display:flex;flex-direction:column;gap:7px}
+  .toast{background:#170c10;border:1px solid var(--border);border-left:3px solid var(--red);padding:9px 13px;font-size:11px}
   .toast.success{border-left-color:var(--green)}
-  .toast.danger{border-left-color:#ff6b7a}
-  @keyframes slideIn{from{opacity:0;transform:translateX(20px)}to{opacity:1;transform:none}}
+  .empty{padding:34px;text-align:center;color:var(--muted)}
+  .file-row{display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid rgba(255,45,63,.08)}
+  .view{display:none}.view.active{display:block}
+  code{color:#ff8a95}
 </style>
 </head>
 <body>
@@ -427,238 +348,358 @@ HTML = r"""<!DOCTYPE html>
       <div class="brand-mark">A</div>
       <div>
         <div class="brand-name">AXC<span>·</span>Hosting</div>
-        <div class="brand-sub">node v2.4</div>
+        <div style="font-size:9px;color:#6d4a52;letter-spacing:.16em">REAL PANEL</div>
       </div>
     </div>
     <div class="nav-label">Platform</div>
-    <div class="nav-item"><span>Overview</span></div>
-    <div class="nav-item"><span>Templates</span></div>
-    <div class="nav-item"><span>Domains</span></div>
-    <div class="nav-item"><span>Backups</span></div>
-    <div class="nav-label">Projects <b>+</b></div>
-    <div class="nav-item active">
-      <span>AXC's Workspace</span>
-      <span class="nav-badge" id="navCount">0</span>
+    <div class="nav-item active" data-view="deployments" onclick="switchView('deployments',this)">
+      <span>Deployments</span><span class="nav-badge" id="navCount">0</span>
     </div>
-    <div class="nav-label">Account</div>
-    <div class="nav-item"><span>Billing</span></div>
-    <div class="nav-item"><span>Referrals</span></div>
-    <div class="nav-item"><span>Settings</span></div>
-    <div class="sidebar-foot">
-      <div class="nav-label">Resources</div>
-      <div class="nav-item"><span>Documentation</span></div>
-      <div class="nav-item"><span>Developer</span></div>
-      <div class="nav-item"><span>Status</span></div>
-      <div class="nav-item"><span>Discord</span></div>
-    </div>
+    <div class="nav-item" data-view="overview" onclick="switchView('overview',this)"><span>Overview</span></div>
+    <div class="nav-item" data-view="templates" onclick="switchView('templates',this)"><span>Templates</span></div>
+    <div class="nav-item" data-view="domains" onclick="switchView('domains',this)"><span>Domains / Routes</span></div>
+    <div class="nav-item" data-view="backups" onclick="switchView('backups',this)"><span>Backups</span></div>
+    <div class="nav-item" data-view="settings" onclick="switchView('settings',this)"><span>Settings</span></div>
   </aside>
+
   <div class="main">
     <header class="topbar">
       <div class="search">
-        <input type="text" id="searchInput" placeholder="search deployments / runtimes ..." oninput="render()">
-        <span class="kbd">CTRL K</span>
+        <input type="text" id="searchInput" placeholder="search deployments..." oninput="renderDeployments()">
       </div>
-      <div class="top-actions">
-        <button class="btn">Ask AI</button>
-        <button class="btn">Support</button>
-        <div class="avatar">A</div>
-      </div>
+      <button class="btn primary" onclick="openDeployModal()">+ Upload & Deploy</button>
     </header>
+
     <div class="scroll">
-      <section class="hero">
-        <h1>AXC's <em>Workspace</em></h1>
-        <div class="tabs">
-          <div class="tab active">Deployments</div>
-          <div class="tab">Activity</div>
-          <div class="tab">Shared</div>
-          <div class="tab">Settings</div>
+      <!-- DEPLOYMENTS VIEW -->
+      <section class="view active" id="view-deployments">
+        <div class="hero">
+          <h1>AXC <em>Deployments</em></h1>
+          <div style="color:var(--muted);font-size:11px">Upload ZIP or files → Live URL at <code>/apps/&lt;slug&gt;/</code></div>
         </div>
-      </section>
-      <div class="stat-grid">
-        <div class="stat"><div class="stat-label">Total Deployments</div><div class="stat-value" id="statTotal">0</div></div>
-        <div class="stat"><div class="stat-label">Running</div><div class="stat-value" id="statRunning">0</div></div>
-        <div class="stat"><div class="stat-label">Cluster CPU</div><div class="stat-value"><span id="statCpu">0</span><span class="unit">%</span></div></div>
-        <div class="stat"><div class="stat-label">Cluster Memory</div><div class="stat-value"><span id="statMem">0</span><span class="unit">%</span></div></div>
-      </div>
-      <div class="grid">
-        <section class="window">
-          <div class="window-bar">
-            <div class="window-title">Deployments <span id="depCount">0</span></div>
-            <div class="window-tools">
-              <button class="btn primary" onclick="openModal()">+ New Deployment</button>
+        <div class="stat-grid">
+          <div class="stat"><div class="stat-label">Total Apps</div><div class="stat-value" id="sTotal">0</div></div>
+          <div class="stat"><div class="stat-label">Running</div><div class="stat-value" id="sRun">0</div></div>
+          <div class="stat"><div class="stat-label">Disk Used</div><div class="stat-value" id="sDisk">0 MB</div></div>
+          <div class="stat"><div class="stat-label">Backups</div><div class="stat-value" id="sBackups">0</div></div>
+        </div>
+        <div class="grid-2">
+          <div class="window">
+            <div class="window-bar">
+              <div class="window-title">Real Deployments</div>
+              <button class="btn-xs" onclick="loadAll()">Refresh</button>
             </div>
-          </div>
-          <div class="table-wrap">
             <table>
               <thead>
-                <tr>
-                  <th>Name</th><th>Status</th><th>Uptime</th><th>Backup</th>
-                  <th>Memory</th><th>CPU</th><th>Storage</th><th></th>
-                </tr>
+                <tr><th>Name / Runtime</th><th>Status</th><th>Entry</th><th>Disk</th><th>Actions</th></tr>
               </thead>
               <tbody id="tbody"></tbody>
             </table>
           </div>
-        </section>
-        <div style="display:flex;flex-direction:column;gap:12px">
-          <section class="window">
-            <div class="window-bar">
-              <div class="window-title">Resource Monitor</div>
-              <div class="window-tools" style="font-size:9px;color:#6d4a52;letter-spacing:.1em">LIVE</div>
-            </div>
-            <div class="chart-wrap"><canvas id="chart"></canvas></div>
-            <div class="legend">
-              <span><i class="swatch" style="background:#ff2d3f"></i>CPU</span>
-              <span><i class="swatch" style="background:#00e6a0"></i>MEMORY</span>
-            </div>
-          </section>
-          <section class="window">
-            <div class="window-bar">
-              <div class="window-title">Activity Log</div>
-              <div class="window-tools" style="font-size:9px;color:#6d4a52;letter-spacing:.1em">EVENTS</div>
-            </div>
-            <div class="log-list" id="logList"><div class="log-empty">Loading activity ...</div></div>
-          </section>
+          <div class="window">
+            <div class="window-bar"><div class="window-title">Activity Log</div></div>
+            <div class="log-list" id="eventLog"></div>
+          </div>
         </div>
-      </div>
-    </div>
-    <div class="statusbar">
-      <span><i class="live-dot"></i>Live</span>
-      <span>Polling <b>2s</b></span>
-      <span>Nodes <b>3</b></span>
-      <span style="margin-left:auto">AXC Hosting © 2026</span>
+      </section>
+
+      <!-- OVERVIEW -->
+      <section class="view" id="view-overview">
+        <div class="hero"><h1>System <em>Overview</em></h1></div>
+        <div class="window" style="padding:14px">
+          <p style="margin-bottom:8px">Storage path: <code id="ovDir"></code></p>
+          <p style="margin-bottom:8px">Python: <code id="ovPy"></code></p>
+          <p>Active processes: <code id="ovProcs">0</code></p>
+        </div>
+      </section>
+
+      <!-- TEMPLATES -->
+      <section class="view" id="view-templates">
+        <div class="hero"><h1>Quick <em>Templates</em></h1></div>
+        <div class="window" style="padding:14px;display:flex;gap:10px;flex-wrap:wrap">
+          <button class="btn primary" onclick="quickTemplate('static')">Deploy Static HTML Starter</button>
+          <button class="btn" onclick="quickTemplate('python')">Deploy Python HTTP Server</button>
+          <button class="btn" onclick="quickTemplate('node')">Deploy Node HTTP Server</button>
+        </div>
+      </section>
+
+      <!-- DOMAINS -->
+      <section class="view" id="view-domains">
+        <div class="hero">
+          <h1>Routes & <em>Aliases</em></h1>
+          <button class="btn primary" onclick="addDomain()">+ Add Alias</button>
+        </div>
+        <div class="window" style="padding:14px">
+          <div style="display:flex;gap:8px;margin-bottom:12px">
+            <input type="text" id="domPath" placeholder="/my-site" style="background:#0c0507;border:1px solid var(--border);color:#fff;padding:7px;font-family:var(--mono)">
+            <select id="domSlug" style="background:#0c0507;border:1px solid var(--border);color:#fff;padding:7px;font-family:var(--mono)"></select>
+          </div>
+          <div id="domList"></div>
+        </div>
+      </section>
+
+      <!-- BACKUPS -->
+      <section class="view" id="view-backups">
+        <div class="hero"><h1>ZIP <em>Backups</em></h1></div>
+        <div class="window" style="padding:14px" id="backupList"></div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section class="view" id="view-settings">
+        <div class="hero"><h1>Panel <em>Settings</em></h1></div>
+        <div class="window" style="padding:14px;max-width:480px">
+          <div class="field"><label>Default Python Entry</label><input type="text" id="setPy"></div>
+          <div class="field"><label>Default Node Entry</label><input type="text" id="setNode"></div>
+          <button class="btn primary" onclick="saveSettings()">Save Settings</button>
+        </div>
+      </section>
     </div>
   </div>
 </div>
-<div class="modal-bg" id="modal">
+
+<!-- DEPLOY MODAL -->
+<div class="modal-bg" id="deployModal">
   <div class="modal">
-    <div class="modal-bar">
-      <h2>New Deployment</h2>
-      <button class="modal-close" onclick="closeModal()">✕</button>
+    <div class="window-bar">
+      <div class="window-title">Upload & Deploy App</div>
+      <button class="btn-xs" onclick="closeModal('deployModal')">✕</button>
     </div>
     <div class="modal-body">
-      <div class="field"><label><span>Name</span></label><input type="text" id="mName" placeholder="e.g. my-discord-bot" maxlength="32"></div>
-      <div class="field"><label><span>Runtime</span></label><select id="mRuntime"><option value="Python">Python</option><option value="Node.js">Node.js</option><option value="Go">Go</option></select></div>
-      <div class="field"><label><span>Memory (RAM)</span><b id="lblMem">512 MB</b></label><input type="range" id="mMem" min="128" max="4096" step="128" value="512" oninput="document.getElementById('lblMem').textContent=this.value+' MB'"></div>
-      <div class="field"><label><span>CPU Limit</span><b id="lblCpu">50%</b></label><input type="range" id="mCpu" min="10" max="100" step="5" value="50" oninput="document.getElementById('lblCpu').textContent=this.value+'%'"></div>
-      <div class="field"><label><span>Storage</span><b id="lblStorage">1024 MB</b></label><input type="range" id="mStorage" min="256" max="8192" step="256" value="1024" oninput="document.getElementById('lblStorage').textContent=this.value+' MB'"></div>
+      <div class="field"><label>App Name</label><input type="text" id="dName" placeholder="e.g. my-portfolio"></div>
+      <div class="field">
+        <label>Runtime</label>
+        <select id="dRuntime">
+          <option value="Static">Static (HTML/CSS/JS hosted at /apps/&lt;slug&gt;/)</option>
+          <option value="Python">Python (runs background process)</option>
+          <option value="Node.js">Node.js (runs background process)</option>
+        </select>
+      </div>
+      <div class="field"><label>Entry File (optional)</label><input type="text" id="dEntry" placeholder="index.html / app.py / index.js"></div>
+      <div class="field"><label>Upload ZIP Archive</label><input type="file" id="dZip" accept=".zip"></div>
+      <div class="field"><label>Or Upload Individual Files</label><input type="file" id="dFiles" multiple></div>
     </div>
     <div class="modal-foot">
-      <button class="btn" onclick="closeModal()">Cancel</button>
-      <button class="btn primary" onclick="createDep()">Deploy</button>
+      <button class="btn" onclick="closeModal('deployModal')">Cancel</button>
+      <button class="btn primary" onclick="submitDeploy()">Deploy</button>
     </div>
   </div>
 </div>
+
+<!-- LOGS / FILES MODAL -->
+<div class="modal-bg" id="inspectModal">
+  <div class="modal" style="width:660px">
+    <div class="window-bar">
+      <div class="window-title" id="inspectTitle">Inspector</div>
+      <button class="btn-xs" onclick="closeModal('inspectModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex;gap:8px;margin-bottom:10px">
+        <button class="btn-xs" onclick="switchInspectTab('logs')">Console Logs</button>
+        <button class="btn-xs" onclick="switchInspectTab('files')">Files</button>
+        <button class="btn-xs" id="btnBackupNow">Create ZIP Backup</button>
+      </div>
+      <pre id="inspectLogs" style="background:#090406;border:1px solid var(--border-soft);padding:10px;max-height:320px;overflow:auto;font-size:11px;color:#00e6a0"></pre>
+      <div id="inspectFiles" style="display:none;max-height:320px;overflow:auto"></div>
+    </div>
+  </div>
+</div>
+
 <div class="toasts" id="toasts"></div>
+
 <script>
-let data = [], events = [];
-const hist = { cpu: [], mem: [] };
+let state = { deployments: [], events: [], domains: [], backups: [], settings: {}, info: {} };
+let activeInspectId = null;
+
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function clamp(v,lo,hi){return Math.max(lo,Math.min(hi,v));}
-function fmtUptime(sec){if(!sec)return '—';const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=Math.floor(sec%60);return h>0?h+'h '+m+'m':m>0?m+'m '+s+'s':s+'s';}
-function fmtTime(t){return new Date(t*1000).toLocaleTimeString('en-GB',{hour12:false});}
-function toast(msg,type){const box=document.getElementById('toasts'),el=document.createElement('div');el.className='toast '+(type||'');el.textContent=msg;box.appendChild(el);setTimeout(()=>{el.style.transition='opacity .25s,transform .25s';el.style.opacity='0';el.style.transform='translateX(20px)';setTimeout(()=>el.remove(),260);},2600);}
-function openModal(){document.getElementById('modal').classList.add('open');setTimeout(()=>document.getElementById('mName').focus(),60);}
-function closeModal(){document.getElementById('modal').classList.remove('open');}
-document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();document.getElementById('searchInput').focus();}});
-document.getElementById('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal();});
-async function load(){
-  try{
-    const [r1,r2]=await Promise.all([fetch('/api/deployments'),fetch('/api/events')]);
-    data=await r1.json();events=await r2.json();
-    pushHistory();render();renderEvents();drawChart();
-  }catch(err){console.error('load failed',err);}
+function toast(msg, type){
+  const el=document.createElement('div');
+  el.className='toast '+(type||'');
+  el.textContent=msg;
+  document.getElementById('toasts').appendChild(el);
+  setTimeout(()=>el.remove(),2800);
 }
-function pushHistory(){
-  const running=data.filter(d=>d.status==='Running');
-  const cpuLim=running.reduce((s,d)=>s+d.cpu_limit,0)||1;
-  const memLim=running.reduce((s,d)=>s+d.mem_limit,0)||1;
-  hist.cpu.push(clamp(Math.round(running.reduce((s,d)=>s+d.cpu_used,0)/cpuLim*100),0,100));
-  hist.mem.push(clamp(Math.round(running.reduce((s,d)=>s+d.mem_used,0)/memLim*100),0,100));
-  if(hist.cpu.length>60){hist.cpu.shift();hist.mem.shift();}
+function openModal(id){document.getElementById(id).classList.add('open');}
+function closeModal(id){document.getElementById(id).classList.remove('open');}
+function switchView(name, el){
+  document.querySelectorAll('.nav-item').forEach(n=>n.classList.remove('active'));
+  if(el) el.classList.add('active');
+  document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
+  document.getElementById('view-'+name).classList.add('active');
 }
-function render(){
-  const q=(document.getElementById('searchInput').value||'').toLowerCase();
-  const list=data.filter(d=>d.name.toLowerCase().includes(q)||d.runtime.toLowerCase().includes(q));
-  const running=data.filter(d=>d.status==='Running');
-  const totalCpuLim=data.reduce((s,d)=>s+d.cpu_limit,0)||1;
-  const totalMemLim=data.reduce((s,d)=>s+d.mem_limit,0)||1;
-  document.getElementById('statTotal').textContent=data.length;
-  document.getElementById('statRunning').textContent=running.length;
-  document.getElementById('statCpu').textContent=Math.round(running.reduce((s,d)=>s+d.cpu_used,0)/totalCpuLim*100);
-  document.getElementById('statMem').textContent=Math.round(running.reduce((s,d)=>s+d.mem_used,0)/totalMemLim*100);
-  document.getElementById('depCount').textContent=list.length;
-  document.getElementById('navCount').textContent=data.length;
-  const tbody=document.getElementById('tbody');
-  if(!list.length){tbody.innerHTML='<tr><td colspan="8" style="padding:28px;text-align:center;color:#9a727a">No deployments match your search.</td></tr>';return;}
-  tbody.innerHTML=list.map(d=>{
-    const memPct=Math.min(100,Math.round((d.mem_used/d.mem_limit)*100));
-    const stoPct=Math.min(100,Math.round((d.storage_used/d.storage_limit)*100));
-    const icon=d.runtime==='Python'?'PY':d.runtime==='Node.js'?'JS':'GO';
-    const isRunning=d.status==='Running';
+function openDeployModal(){openModal('deployModal');}
+
+async function loadAll(){
+  const res = await fetch('/api/state');
+  state = await res.json();
+  renderDeployments();
+  renderEvents();
+  renderDomains();
+  renderBackups();
+  renderOverview();
+  document.getElementById('setPy').value = state.settings.default_python_entry || 'app.py';
+  document.getElementById('setNode').value = state.settings.default_node_entry || 'index.js';
+  if(activeInspectId) refreshInspect();
+}
+
+function renderDeployments(){
+  const q = (document.getElementById('searchInput').value||'').toLowerCase();
+  const deps = state.deployments.filter(d=>d.name.toLowerCase().includes(q)||d.runtime.toLowerCase().includes(q));
+  const running = state.deployments.filter(d=>d.status==='Running').length;
+  const disk = state.deployments.reduce((s,d)=>s+(d.storage_used||0),0).toFixed(1);
+  document.getElementById('sTotal').textContent = state.deployments.length;
+  document.getElementById('navCount').textContent = state.deployments.length;
+  document.getElementById('sRun').textContent = running;
+  document.getElementById('sDisk').textContent = disk + ' MB';
+  document.getElementById('sBackups').textContent = state.backups.length;
+
+  const tb = document.getElementById('tbody');
+  if(!deps.length){
+    tb.innerHTML = '<tr><td colspan="5" class="empty">No deployments yet. Click <b>+ Upload & Deploy</b> or pick a Template.</td></tr>';
+    return;
+  }
+  tb.innerHTML = deps.map(d=>{
+    const isRun = d.status === 'Running';
+    const openLink = d.runtime === 'Static'
+      ? `<a class="btn-xs" href="/apps/${esc(d.slug)}/" target="_blank">Open</a>`
+      : '';
     return `<tr>
-      <td><div class="dep"><div class="dep-icon">${icon}</div><div><div class="dep-name">${esc(d.name)}</div><div class="dep-sub">${esc(d.runtime)}</div></div></div></td>
-      <td><span class="status ${d.status}"><span class="dot ${d.status}"></span>${d.status}</span></td>
-      <td style="color:#9a727a">${fmtUptime(d.uptime)}</td>
-      <td style="color:#9a727a">${esc(d.backup)}</td>
-      <td><div class="bar"><div class="bar-top"><b>${d.mem_used} MB</b><span>/ ${d.mem_limit} MB</span></div><div class="bar-track"><div class="bar-fill" style="width:${memPct}%"></div></div></div></td>
-      <td style="color:#9a727a">${d.cpu_used}% <span style="color:#6d4a52">/ ${d.cpu_limit}%</span></td>
-      <td><div class="bar"><div class="bar-top"><b>${d.storage_used} MB</b><span>/ ${d.storage_limit} MB</span></div><div class="bar-track"><div class="bar-fill" style="width:${stoPct}%"></div></div></div></td>
-      <td><div class="acts"><button class="btn-xs" onclick="toggleDep('${d.id}')">${isRunning?'Stop':'Start'}</button><button class="btn-xs danger" onclick="deleteDep('${d.id}')">Delete</button></div></td>
+      <td><b>${esc(d.name)}</b><br><span style="color:var(--muted);font-size:10px">${esc(d.runtime)} · /apps/${esc(d.slug)}/</span></td>
+      <td><span class="status"><i class="dot ${d.status}"></i>${d.status}</span></td>
+      <td><code>${esc(d.entry||'—')}</code></td>
+      <td>${d.storage_used||0} MB</td>
+      <td><div class="acts">
+        ${openLink}
+        <button class="btn-xs" onclick="toggleDep('${d.id}')">${isRun?'Stop':'Start'}</button>
+        <button class="btn-xs" onclick="inspectDep('${d.id}','${esc(d.name)}')">Logs/Files</button>
+        <button class="btn-xs danger" onclick="deleteDep('${d.id}')">Delete</button>
+      </div></td>
     </tr>`;
   }).join('');
 }
+
 function renderEvents(){
-  const el=document.getElementById('logList');
-  if(!events.length){el.innerHTML='<div class="log-empty">No activity yet</div>';return;}
-  el.innerHTML=events.map(e=>`<div class="log-line"><span class="log-t">${fmtTime(e.t)}</span><span class="log-m ${esc(e.level)}">${esc(e.msg)}</span></div>`).join('');
+  const el = document.getElementById('eventLog');
+  if(!state.events.length){el.innerHTML='<div class="empty">No events yet</div>';return;}
+  el.innerHTML = state.events.map(e=>`<div class="log-line"><span style="color:#6d4a52">${new Date(e.t*1000).toLocaleTimeString()}</span> ${esc(e.msg)}</div>`).join('');
 }
-function drawChart(){
-  const c=document.getElementById('chart');if(!c)return;
-  const dpr=window.devicePixelRatio||1,w=c.clientWidth||300,h=c.clientHeight||118;
-  if(c.width!==Math.round(w*dpr)||c.height!==Math.round(h*dpr)){c.width=Math.round(w*dpr);c.height=Math.round(h*dpr);}
-  const ctx=c.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
-  ctx.strokeStyle='rgba(255,45,63,.10)';ctx.lineWidth=1;
-  for(let i=1;i<4;i++){const y=Math.round(h*i/4)+0.5;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();}
-  for(let i=1;i<6;i++){const x=Math.round(w*i/6)+0.5;ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke();}
-  const series=(arr,stroke,fill)=>{
-    if(arr.length<2)return;
-    const step=w/Math.max(arr.length-1,1);
-    const pt=(v,i)=>({x:i*step,y:h-(v/100)*h*0.88-h*0.06});
-    ctx.beginPath();arr.forEach((v,i)=>{const p=pt(v,i);i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y);});
-    ctx.strokeStyle=stroke;ctx.lineWidth=1.7;ctx.lineJoin='round';ctx.shadowColor=stroke;ctx.shadowBlur=10;ctx.stroke();ctx.shadowBlur=0;
-    const last=pt(arr[arr.length-1],arr.length-1);ctx.lineTo(last.x,h);ctx.lineTo(0,h);ctx.closePath();ctx.fillStyle=fill;ctx.fill();
-  };
-  series(hist.cpu,'#ff2d3f','rgba(255,45,63,.13)');
-  series(hist.mem,'#00e6a0','rgba(0,230,160,.10)');
+
+function renderOverview(){
+  document.getElementById('ovDir').textContent = state.info.apps_dir || '';
+  document.getElementById('ovPy').textContent = state.info.python || '';
+  document.getElementById('ovProcs').textContent = state.info.active_procs || 0;
 }
-async function createDep(){
-  const payload={name:(document.getElementById('mName').value||'').trim()||'new-app',runtime:document.getElementById('mRuntime').value,mem_limit:Number(document.getElementById('mMem').value),cpu_limit:Number(document.getElementById('mCpu').value),storage_limit:Number(document.getElementById('mStorage').value)};
-  try{
-    const res=await fetch('/api/deployments',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    if(!res.ok)throw new Error('deploy failed');
-    toast(`Deployed "${payload.name}"`,'success');
-  }catch(err){toast('Deployment failed','danger');}
-  document.getElementById('mName').value='';closeModal();load();
+
+function renderDomains(){
+  const sel = document.getElementById('domSlug');
+  sel.innerHTML = state.deployments.map(d=>`<option value="${esc(d.slug)}">${esc(d.name)} (${esc(d.slug)})</option>`).join('');
+  const el = document.getElementById('domList');
+  el.innerHTML = (state.domains||[]).map(x=>`<div class="file-row"><code>${esc(x.path)}</code> → <span>/apps/${esc(x.slug)}/</span></div>`).join('') || '<div class="empty">No custom aliases</div>';
 }
+
+function renderBackups(){
+  const el = document.getElementById('backupList');
+  el.innerHTML = (state.backups||[]).map(b=>`<div class="file-row"><span>${esc(b.name)}</span><a class="btn-xs" href="/api/backups/${encodeURIComponent(b.name)}">Download</a></div>`).join('') || '<div class="empty">No backups yet</div>';
+}
+
+async function submitDeploy(){
+  const fd = new FormData();
+  fd.append('name', document.getElementById('dName').value || 'app');
+  fd.append('runtime', document.getElementById('dRuntime').value);
+  fd.append('entry', document.getElementById('dEntry').value);
+  const zip = document.getElementById('dZip').files[0];
+  if(zip) fd.append('zip_file', zip);
+  for(const f of document.getElementById('dFiles').files) fd.append('files', f);
+  const res = await fetch('/api/deployments', { method:'POST', body:fd });
+  const data = await res.json();
+  if(!res.ok){ toast(data.error||'Deploy failed'); return; }
+  toast('Deployed '+data.name, 'success');
+  closeModal('deployModal');
+  document.getElementById('dName').value='';
+  document.getElementById('dEntry').value='';
+  document.getElementById('dZip').value='';
+  document.getElementById('dFiles').value='';
+  loadAll();
+}
+
+async function quickTemplate(kind){
+  const res = await fetch('/api/templates/'+kind, { method:'POST' });
+  const data = await res.json();
+  if(res.ok){ toast('Template deployed: '+data.name, 'success'); loadAll(); switchView('deployments'); }
+}
+
 async function toggleDep(id){
-  try{
-    await fetch(`/api/deployments/${id}/toggle`,{method:'POST'});
-    const dep=data.find(d=>d.id===id);
-    if(dep)toast(`${dep.name} → ${dep.status==='Running'?'Suspended':'Running'}`);
-  }catch(err){toast('Toggle failed','danger');}
-  load();
+  const res = await fetch(`/api/deployments/${id}/toggle`, { method:'POST' });
+  const data = await res.json();
+  if(!res.ok) toast(data.error||'Failed');
+  loadAll();
 }
+
 async function deleteDep(id){
-  const dep=data.find(d=>d.id===id);
-  if(dep&&!confirm(`Delete deployment "${dep.name}"?`))return;
-  try{await fetch(`/api/deployments/${id}`,{method:'DELETE'});toast('Deployment deleted','danger');}catch(err){toast('Delete failed','danger');}
-  load();
+  if(!confirm('Delete deployment and its files?')) return;
+  await fetch(`/api/deployments/${id}`, { method:'DELETE' });
+  toast('Deleted');
+  loadAll();
 }
-window.addEventListener('resize',drawChart);load();setInterval(load,2000);
+
+function inspectDep(id, name){
+  activeInspectId = id;
+  document.getElementById('inspectTitle').textContent = 'Inspector — ' + name;
+  document.getElementById('btnBackupNow').onclick = async()=>{
+    const r = await fetch(`/api/deployments/${id}/backup`, { method:'POST' });
+    if(r.ok){ toast('Backup created', 'success'); loadAll(); }
+  };
+  switchInspectTab('logs');
+  openModal('inspectModal');
+  refreshInspect();
+}
+
+function switchInspectTab(tab){
+  document.getElementById('inspectLogs').style.display = tab==='logs'?'block':'none';
+  document.getElementById('inspectFiles').style.display = tab==='files'?'block':'none';
+}
+
+async function refreshInspect(){
+  if(!activeInspectId) return;
+  const [lRes, fRes] = await Promise.all([
+    fetch(`/api/deployments/${activeInspectId}/logs`),
+    fetch(`/api/deployments/${activeInspectId}/files`),
+  ]);
+  const logs = await lRes.json();
+  const files = await fRes.json();
+  const pre = document.getElementById('inspectLogs');
+  pre.textContent = (logs.lines||[]).join('\n') || '(no logs yet)';
+  pre.scrollTop = pre.scrollHeight;
+  document.getElementById('inspectFiles').innerHTML = (files.files||[]).map(f=>`<div class="file-row"><code>${esc(f.path)}</code><span>${f.size} B</span></div>`).join('') || '<div class="empty">Empty</div>';
+}
+
+async function addDomain(){
+  const path = document.getElementById('domPath').value.trim();
+  const slug = document.getElementById('domSlug').value;
+  if(!path) return;
+  await fetch('/api/domains', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path, slug}) });
+  document.getElementById('domPath').value='';
+  loadAll();
+}
+
+async function saveSettings(){
+  await fetch('/api/settings', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({
+      default_python_entry: document.getElementById('setPy').value,
+      default_node_entry: document.getElementById('setNode').value,
+    }),
+  });
+  toast('Settings saved', 'success');
+  loadAll();
+}
+
+loadAll();
+setInterval(loadAll, 3000);
 </script>
 </body>
-</html>"""
+</html>
+"""
 
 
 @app.route("/")
@@ -666,102 +707,256 @@ def index():
     return render_template_string(HTML)
 
 
-@app.route("/health")
-def health():
-    return jsonify({"ok": True, "deployments": len(deployments)})
+@app.route("/apps/<slug>/", defaults={"subpath": "index.html"})
+@app.route("/apps/<slug>/<path:subpath>")
+def serve_app(slug, subpath):
+    slug = _slugify(slug)
+    folder = os.path.join(APPS_DIR, slug)
+    if not os.path.isdir(folder):
+        abort(404)
+    dep = next((d for d in deployments if d["slug"] == slug), None)
+    if dep and dep["status"] != "Running":
+        return "Deployment is stopped.", 503
+    target = os.path.abspath(os.path.join(folder, subpath))
+    if not target.startswith(os.path.abspath(folder)):
+        abort(403)
+    if os.path.isdir(target):
+        subpath = os.path.join(subpath, "index.html")
+    return send_from_directory(folder, subpath)
 
 
-@app.route("/api/deployments", methods=["GET"])
-def get_deps():
-    now = time.time()
-    out = []
+@app.route("/r/<path:alias>")
+def serve_alias(alias):
+    path = "/" + alias.lstrip("/")
+    dom = next((x for x in domains if x["path"] == path), None)
+    if not dom:
+        abort(404)
+    return serve_app(dom["slug"], "index.html")
+
+
+@app.route("/api/state")
+def api_state():
+    backups = sorted(
+        [{"name": fn} for fn in os.listdir(BACKUPS_DIR) if fn.endswith(".zip")],
+        key=lambda x: x["name"],
+        reverse=True,
+    )
     with STATE_LOCK:
         for d in deployments:
-            if d["status"] == "Running":
-                d["mem_used"] = _clamp(d["mem_used"] + random.randint(-10, 12), 12, d["mem_limit"])
-                d["cpu_used"] = _clamp(d["cpu_used"] + random.randint(-2, 3), 1, d["cpu_limit"])
-                if random.random() < 0.2:
-                    d["storage_used"] = min(d["storage_limit"], d["storage_used"] + random.randint(1, 4))
-            item = dict(d)
-            item["uptime"] = int(now - d["started_at"]) if d["status"] == "Running" and d["started_at"] else 0
-            out.append(item)
-    return jsonify(out)
+            d["storage_used"] = _dir_size_mb(os.path.join(APPS_DIR, d["slug"]))
+        return jsonify({
+            "deployments": deployments,
+            "events": events,
+            "domains": domains,
+            "backups": backups,
+            "settings": settings,
+            "info": {
+                "apps_dir": APPS_DIR,
+                "python": sys.executable,
+                "active_procs": len(PROCS),
+            },
+        })
 
 
 @app.route("/api/deployments", methods=["POST"])
-def add_dep():
-    body = request.get_json(silent=True) or {}
-    name = str(body.get("name") or "app").strip()[:32] or "app"
-    runtime = body.get("runtime", "Python")
-    if runtime not in ("Python", "Node.js", "Go"):
-        runtime = "Python"
-    try:
-        mem_limit = _clamp(int(body.get("mem_limit", 512)), 128, 8192)
-        cpu_limit = _clamp(int(body.get("cpu_limit", 50)), 5, 100)
-        storage_limit = _clamp(int(body.get("storage_limit", 1024)), 128, 16384)
-    except (TypeError, ValueError):
-        return jsonify({"error": "Invalid resource values"}), 400
+def api_create_dep():
+    name = (request.form.get("name") or "app").strip()[:32]
+    runtime = request.form.get("runtime", "Static")
+    if runtime not in ("Static", "Python", "Node.js"):
+        runtime = "Static"
+    entry = (request.form.get("entry") or "").strip()
+
+    with STATE_LOCK:
+        base_slug = _slugify(name)
+        slug = base_slug
+        i = 2
+        while os.path.exists(os.path.join(APPS_DIR, slug)):
+            slug = f"{base_slug}-{i}"
+            i += 1
+        folder = os.path.join(APPS_DIR, slug)
+        os.makedirs(folder, exist_ok=True)
+
+        zip_file = request.files.get("zip_file")
+        if zip_file and zip_file.filename:
+            _safe_extract_zip(zip_file.read(), folder)
+
+        for f in request.files.getlist("files"):
+            if f and f.filename:
+                rel = os.path.normpath(f.filename).lstrip("/\\")
+                out_path = os.path.abspath(os.path.join(folder, rel))
+                if out_path.startswith(os.path.abspath(folder)):
+                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                    f.save(out_path)
+
+        # If Static and no index.html uploaded, create a minimal placeholder
+        if runtime == "Static" and not os.path.exists(os.path.join(folder, "index.html")):
+            with open(os.path.join(folder, "index.html"), "w", encoding="utf-8") as fp:
+                fp.write(f"<h1>{name}</h1><p>Uploaded to AXC Hosting.</p>")
+
+        dep = {
+            "id": f"app-{int(time.time() * 1000)}",
+            "name": name,
+            "slug": slug,
+            "runtime": runtime,
+            "entry": entry or _detect_entry(folder, runtime),
+            "status": "Stopped",
+            "pid": None,
+            "started_at": None,
+            "storage_used": _dir_size_mb(folder),
+        }
+        try:
+            _start_process(dep)
+        except Exception as e:
+            append_app_log(dep["id"], f"Start error: {e}")
+
+        deployments.insert(0, dep)
+        log_event(f"Deployed '{name}' ({runtime}) -> /apps/{slug}/", "success")
+        save_state()
+    return jsonify(dep), 201
+
+
+@app.route("/api/templates/<kind>", methods=["POST"])
+def api_template(kind):
+    slug = f"starter-{kind}-{int(time.time()) % 10000}"
+    folder = os.path.join(APPS_DIR, slug)
+    os.makedirs(folder, exist_ok=True)
+    if kind == "python":
+        runtime, entry = "Python", "app.py"
+        with open(os.path.join(folder, "app.py"), "w") as f:
+            f.write("import time\nwhile True:\n    print('AXC Python worker alive', flush=True)\n    time.sleep(10)\n")
+    elif kind == "node":
+        runtime, entry = "Node.js", "index.js"
+        with open(os.path.join(folder, "index.js"), "w") as f:
+            f.write("setInterval(() => console.log('AXC Node worker alive'), 10000);\n")
+    else:
+        runtime, entry = "Static", "index.html"
+        with open(os.path.join(folder, "index.html"), "w") as f:
+            f.write("<!doctype html><meta charset=utf-8><title>AXC Starter</title><body style='background:#0a0507;color:#f2e7e9;font-family:monospace;padding:40px'><h1>AXC Static Site Live</h1></body>")
 
     dep = {
-        "id": f"axc-{int(time.time() * 1000)}",
-        "name": name,
+        "id": f"app-{int(time.time() * 1000)}",
+        "name": slug,
+        "slug": slug,
         "runtime": runtime,
-        "status": "Running",
-        "started_at": time.time(),
-        "backup": "just now",
-        "mem_used": min(64, mem_limit),
-        "mem_limit": mem_limit,
-        "cpu_used": min(5, cpu_limit),
-        "cpu_limit": cpu_limit,
-        "storage_used": 24,
-        "storage_limit": storage_limit,
+        "entry": entry,
+        "status": "Stopped",
+        "pid": None,
+        "started_at": None,
+        "storage_used": _dir_size_mb(folder),
     }
     with STATE_LOCK:
-        deployments.append(dep)
-        log_event(f"Deployment '{name}' deployed ({runtime})", "success")
+        try:
+            _start_process(dep)
+        except Exception as e:
+            append_app_log(dep["id"], str(e))
+        deployments.insert(0, dep)
+        log_event(f"Template '{slug}' deployed", "success")
         save_state()
     return jsonify(dep), 201
 
 
 @app.route("/api/deployments/<dep_id>/toggle", methods=["POST"])
-def toggle_dep(dep_id):
+def api_toggle(dep_id):
     with STATE_LOCK:
-        for d in deployments:
-            if d["id"] == dep_id:
-                if d["status"] == "Running":
-                    d["status"] = "Suspended"
-                    d["started_at"] = None
-                    d["mem_used"] = 0
-                    d["cpu_used"] = 0
-                    log_event(f"Deployment '{d['name']}' suspended", "warn")
-                else:
-                    d["status"] = "Running"
-                    d["started_at"] = time.time()
-                    d["mem_used"] = min(84, d["mem_limit"])
-                    d["cpu_used"] = min(6, d["cpu_limit"])
-                    log_event(f"Deployment '{d['name']}' started", "success")
+        dep = next((d for d in deployments if d["id"] == dep_id), None)
+        if not dep:
+            return jsonify({"error": "Not found"}), 404
+        if dep["status"] == "Running":
+            _stop_process(dep)
+            log_event(f"Stopped '{dep['name']}'", "warn")
+        else:
+            try:
+                _start_process(dep)
+                log_event(f"Started '{dep['name']}'", "success")
+            except Exception as e:
                 save_state()
-                return jsonify(d)
-    return jsonify({"error": "Not found"}), 404
+                return jsonify({"error": str(e)}), 400
+        save_state()
+        return jsonify(dep)
 
 
 @app.route("/api/deployments/<dep_id>", methods=["DELETE"])
-def delete_dep(dep_id):
+def api_delete(dep_id):
     global deployments
     with STATE_LOCK:
-        target = next((d for d in deployments if d["id"] == dep_id), None)
-        if not target:
+        dep = next((d for d in deployments if d["id"] == dep_id), None)
+        if not dep:
             return jsonify({"error": "Not found"}), 404
+        _stop_process(dep)
+        folder = os.path.join(APPS_DIR, dep["slug"])
+        shutil.rmtree(folder, ignore_errors=True)
         deployments = [d for d in deployments if d["id"] != dep_id]
-        log_event(f"Deployment '{target['name']}' deleted", "danger")
+        log_event(f"Deleted '{dep['name']}'", "danger")
         save_state()
     return jsonify({"ok": True})
 
 
-@app.route("/api/events", methods=["GET"])
-def get_events():
+@app.route("/api/deployments/<dep_id>/logs")
+def api_logs(dep_id):
+    return jsonify({"lines": LOGS.get(dep_id, [])})
+
+
+@app.route("/api/deployments/<dep_id>/files")
+def api_files(dep_id):
+    dep = next((d for d in deployments if d["id"] == dep_id), None)
+    if not dep:
+        return jsonify({"files": []})
+    folder = os.path.join(APPS_DIR, dep["slug"])
+    out = []
+    for root, _, files in os.walk(folder):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            out.append({"path": os.path.relpath(fp, folder), "size": os.path.getsize(fp)})
+    return jsonify({"files": out})
+
+
+@app.route("/api/deployments/<dep_id>/backup", methods=["POST"])
+def api_backup(dep_id):
+    dep = next((d for d in deployments if d["id"] == dep_id), None)
+    if not dep:
+        return jsonify({"error": "Not found"}), 404
+    folder = os.path.join(APPS_DIR, dep["slug"])
+    fname = f"{dep['slug']}-{int(time.time())}.zip"
+    out_zip = os.path.join(BACKUPS_DIR, fname)
+    with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root, _, files in os.walk(folder):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                zf.write(fp, os.path.relpath(fp, folder))
+    log_event(f"Backup created: {fname}", "info")
+    save_state()
+    return jsonify({"ok": True, "file": fname})
+
+
+@app.route("/api/backups/<filename>")
+def api_dl_backup(filename):
+    safe = os.path.basename(filename)
+    return send_from_directory(BACKUPS_DIR, safe, as_attachment=True)
+
+
+@app.route("/api/domains", methods=["POST"])
+def api_add_domain():
+    body = request.get_json(silent=True) or {}
+    path = "/" + str(body.get("path", "")).strip().lstrip("/")
+    slug = _slugify(body.get("slug", ""))
+    if not slug or path == "/":
+        return jsonify({"error": "Invalid alias"}), 400
     with STATE_LOCK:
-        return jsonify(list(events))
+        domains.append({"path": path, "slug": slug})
+        save_state()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/settings", methods=["POST"])
+def api_settings():
+    body = request.get_json(silent=True) or {}
+    with STATE_LOCK:
+        if body.get("default_python_entry"):
+            settings["default_python_entry"] = str(body["default_python_entry"]).strip()
+        if body.get("default_node_entry"):
+            settings["default_node_entry"] = str(body["default_node_entry"]).strip()
+        save_state()
+    return jsonify({"ok": True})
 
 
 if __name__ == "__main__":
